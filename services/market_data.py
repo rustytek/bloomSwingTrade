@@ -37,7 +37,9 @@ _mem_cache: dict[str, dict] = {}
 #   2 -> p52w limited to 252 bars; gc/dc are crossover EVENTS (+ gc_event/
 #        dc_event/ma_state); ann_ret is full-history (ann_ret_1m added);
 #        vol_r is today-vs-prior-20 (+ vol_r_5d); earn_beat removed.
-QUOTE_SCHEMA_VERSION = 2
+#   3 -> next_earnings_date + overnight_bias added. Both are None when the
+#        data is unavailable — missing is unknown, never 0 or guessed.
+QUOTE_SCHEMA_VERSION = 3
 
 
 def _quote_schema_ok(data: dict | None) -> bool:
@@ -113,6 +115,45 @@ def _attach_cache_metadata(data: dict, cached_at: datetime | None) -> dict:
 
 
 # ── Raw yfinance helpers (blocking — run in thread pool) ──────────────────
+
+def _earnings_date_from_info(full_info: dict) -> Optional[str]:
+    """Best-effort next-earnings date as an ISO ``YYYY-MM-DD`` string, or None.
+
+    yfinance coverage is spotty and the shape varies by version and ticker:
+    ``earningsDate`` / ``earningsTimestamp`` / ``earningsTimestampStart`` may
+    be an epoch int/float, a list of epochs or datetimes, a date-like object,
+    or a string. Anything that cannot be turned into a clean date is treated
+    as unknown — never guessed, never raises.
+    """
+    try:
+        for key in ("earningsDate", "earningsTimestampStart",
+                    "earningsTimestamp", "earningsCallTimestampStart"):
+            v = full_info.get(key)
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple)):
+                v = v[0] if v else None
+            if v is None:
+                continue
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                return datetime.fromtimestamp(v, tz=timezone.utc).date().isoformat()
+            if isinstance(v, str):
+                s = v.strip()[:10]
+                if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                    return s
+                continue
+            # datetime / date / pandas Timestamp — anything date-like
+            try:
+                d = v.date() if callable(getattr(v, "date", None)) else v
+                iso = d.isoformat() if callable(getattr(d, "isoformat", None)) else ""
+            except Exception:
+                continue
+            if len(iso) >= 10:
+                return iso[:10]
+        return None
+    except Exception:
+        return None
+
 
 def _fetch_quote_sync(ticker: str) -> dict:
     """Fetch quote + fundamentals synchronously via yfinance."""
@@ -209,6 +250,7 @@ def _fetch_quote_sync(ticker: str) -> dict:
         "beta": round(beta, 2) if beta is not None else None,
         "div": round(div_yield, 2) if div_yield is not None else None,
         "fcf_pos": fcf is not None and fcf > 0,
+        "next_earnings_date": _earnings_date_from_info(full_info),
         # NOTE: no "earn_beat" — yfinance exposes no earnings-beat field at all,
         # so it was always False and its compute_score point was unreachable.
         "earn_soon": False,  # not reliably in yfinance free tier
@@ -235,10 +277,31 @@ def _fetch_history_sync(ticker: str, period: str = "5y") -> list[dict]:
     return bars
 
 
+def _overnight_bias(history: list[dict]) -> Optional[float]:
+    """Mean overnight gap ``open[i] / close[i-1] - 1`` over the last 20 bars.
+
+    None when fewer than 2 bars exist or no usable open/prev-close pairs —
+    unknown is reported as None, never 0. Never raises.
+    """
+    try:
+        gaps = []
+        for i in range(max(1, len(history) - 20), len(history)):
+            bar = history[i] if isinstance(history[i], dict) else {}
+            prev = history[i - 1] if isinstance(history[i - 1], dict) else {}
+            o = bar.get("open")
+            pc = prev.get("close")
+            if (isinstance(o, (int, float)) and isinstance(pc, (int, float))
+                    and math.isfinite(o) and math.isfinite(pc) and pc > 0):
+                gaps.append(o / pc - 1.0)
+        return sum(gaps) / len(gaps) if gaps else None
+    except Exception:
+        return None
+
+
 def _enrich_with_technicals(quote: dict, history: list[dict]) -> dict:
     """Compute all technical indicators and attach to quote dict."""
     if not history:
-        return quote
+        return {**quote, "overnight_bias": None}
 
     closes = [b["close"] for b in history]
     highs = [b["high"] for b in history]
@@ -337,6 +400,9 @@ def _enrich_with_technicals(quote: dict, history: list[dict]) -> dict:
     # Sparkline: last 7 closes for in-table mini trend chart
     spark = [round(v, 2) for v in closes[-7:]]
 
+    # Overnight bias: mean overnight gap over the last 20 bars (None = unknown)
+    overnight_bias = _overnight_bias(history)
+
     enriched = {
         **quote,
         # Field-contract version. Bump whenever the MEANING of an enriched field
@@ -354,6 +420,9 @@ def _enrich_with_technicals(quote: dict, history: list[dict]) -> dict:
         "gc": gc_event,   # legacy alias of gc_event
         "dc": dc_event,   # legacy alias of dc_event
         "p52w": round(p52w, 1) if p52w is not None else None,
+        # Mean overnight gap over the last 20 bars (schema v3). 6 decimals so
+        # small-but-real means don't round-collapse to a misleading 0.0.
+        "overnight_bias": round(overnight_bias, 6) if overnight_bias is not None else None,
         "vol_r": round(vol_r, 2),
         "vol_r_5d": round(vol_r_5d, 2),
         "avg_dollar_vol_m": round(avg_dollar_vol_m, 1) if avg_dollar_vol_m is not None else None,
@@ -402,7 +471,7 @@ async def get_quote(ticker: str, db: Session, force_refresh: bool = False) -> Op
         if _quote_schema_ok(data):
             _mem_cache[cache_key] = {"data": data, "cached_at": quote_cached_at}
             return _attach_cache_metadata(data, quote_cached_at)
-        # else: pre-v2 semantics — fall through to a fresh fetch + re-enrich.
+        # else: behind-current schema — fall through to a fresh fetch + re-enrich.
 
     # 3. Fetch from yfinance
     try:

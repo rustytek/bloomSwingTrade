@@ -89,6 +89,29 @@ async def _scheduled_report_job():
         db.close()
 
 
+async def _scheduled_guide_job():
+    """Weekday 05:45: a fresh Playbook AI guide per user (services/guide_service).
+    Runs through the out-of-process job worker like the daily report — an LLM
+    call on this event loop is what got the add-on SIGKILLed by the watchdog."""
+    from services import guide_service
+    db = SessionLocal()
+    try:
+        users = db.query(User).all()
+        if not users:
+            return
+        logger.info("Scheduler: generating Playbook guides for %s users", len(users))
+        for user in users:
+            try:
+                await guide_service.run_daily_guide_job(db, user.id, triggered_by="schedule")
+            except Exception as e:
+                logger.error("Scheduler: guide failed for user %s: %s", user.username, e)
+        logger.info("Scheduler: Playbook guides complete")
+    except Exception as e:
+        logger.error("Scheduler: guide generation failed: %s", e)
+    finally:
+        db.close()
+
+
 async def _scheduled_equity_snapshot_job():
     """After the close: one `close` equity snapshot per user for the circuit
     breaker (services/circuit_breaker.py). Cached prices + one journal sum per
@@ -137,7 +160,12 @@ def init_db():
         admin = db.query(User).filter(User.username == settings.admin_user).first()
         if admin:
             changed = False
-            if not verify_password(settings.admin_pass, admin.password_hash):
+            # A UI-changed password must survive restarts — re-seeding from
+            # ADMIN_PASS every boot would silently revert it to "changeme".
+            # Re-sync only when a non-default value is configured (the
+            # deliberate password-reset path).
+            if (settings.admin_pass != "changeme"
+                    and not verify_password(settings.admin_pass, admin.password_hash)):
                 admin.password_hash = hash_password(settings.admin_pass)
                 changed = True
             if not admin.is_admin:
@@ -276,6 +304,7 @@ def ensure_schema_migrations():
             "breaker_drawdown_halt_pct": "FLOAT",
             "breaker_loss_streak": "INTEGER",
             "regime_sizing": "BOOLEAN DEFAULT 0",
+            "kelly_sizing": "BOOLEAN DEFAULT 0",
         })
         _ensure_columns(conn, "portfolio_positions", {
             "stop_loss": "FLOAT",
@@ -488,6 +517,15 @@ async def lifespan(app: FastAPI):
         id="daily_report",
         replace_existing=True,
     )
+    # 05:45 weekdays: fresh Playbook guide per user (after the 05:30 reports).
+    _scheduler.add_job(
+        _scheduled_guide_job,
+        CronTrigger(day_of_week="mon-fri", hour=5, minute=45, timezone="America/New_York"),
+        id="daily_guide",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     _scheduler.add_job(
         _scheduled_watchlist_snapshot_job,
         CronTrigger(day_of_week="mon", hour=6, minute=0),
@@ -524,7 +562,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="SwingTrader",
     description="Swing trading screener with AI analysis hooks",
-    version="1.24.0",
+    version="1.25.0",
     lifespan=lifespan,
     docs_url="/api/docs",
     redoc_url="/api/redoc",

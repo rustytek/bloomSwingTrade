@@ -13,6 +13,10 @@ EQUITY (the app does not track cash):
     equity = account_size + realized P&L (every journal row)
                           + unrealized P&L (open positions × (last cached price − avg cost))
 
+Partial sells are never journaled (services/broker_service.apply_fill), so
+realized losses from partial exits don't enter the equity series until the
+position fully closes — a deliberate trade-off documented there.
+
 A position with no cached price contributes 0 unrealized P&L and is counted in
 `unpriced` (reported, never silently assumed flat without saying so). Prices
 come from the StockCache only — computing equity never triggers a network

@@ -91,8 +91,8 @@ def register(
         password_hash=hash_password(req.password),
         email=req.email,
         is_admin=req.is_admin,
-        litellm_api_key=(req.litellm_api_key or None),
     )
+    user.set_litellm_key(req.litellm_api_key)
     db.add(user)
     db.commit()
     db.refresh(user)
@@ -124,7 +124,7 @@ def update_user(
     if req.clear_litellm_key:
         user.litellm_api_key = None
     elif req.litellm_api_key:
-        user.litellm_api_key = req.litellm_api_key
+        user.set_litellm_key(req.litellm_api_key)
 
     db.commit()
     db.refresh(user)

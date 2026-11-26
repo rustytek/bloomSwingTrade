@@ -125,10 +125,27 @@ def _detect_transition(adx_series: list[dict | None]) -> dict:
     return {"changed": True, "direction": direction, "reason": reason}
 
 
+def _days_in_state(adx_series: list[dict | None], current_label: str | None) -> int | None:
+    """Trading days the trend-strength state has been in force — the "day N of
+    this regime" counter. Counts back over valid ADX readings while the label
+    stays the same; None when it can't be judged."""
+    if current_label not in ("trending", "transition", "choppy"):
+        return None
+    days = 0
+    for v in reversed(adx_series):
+        if not v or v.get("adx") is None:
+            continue
+        if trend_strength_label(v["adx"]) != current_label:
+            break
+        days += 1
+    return days or None
+
+
 def classify_regime(
     spy_bars: list[dict],
     vix_last: float | None = None,
     breadth_pct: float | None = None,
+    vix3m_last: float | None = None,
 ) -> dict:
     """Classify the current market into one of QUADRANTS, with the ADX
     reading and a "why change" transition event when the trend-strength
@@ -144,6 +161,7 @@ def classify_regime(
             "adx_trend": None,
             "above_200ma": None,
             "transition": {"changed": False, "reason": None},
+            "days_in_state": None,
             "reasons": ["Not enough SPY history cached yet."],
             # Unknown market -> no regime sizing adjustment (never a guess).
             "risk": {"score": None, "multiplier": 1.0, "floor": regime_risk.REGIME_MULTIPLIER_MIN,
@@ -181,7 +199,8 @@ def classify_regime(
     # Continuous reading of the same inputs (ML4T gap 4): a risk multiplier
     # and fuzzy quadrant memberships. Informational unless the user turns on
     # regime sizing — the quadrant below still comes from the hard tree.
-    risk = regime_risk.market_risk(adx_now, spy_vs_ma200_pct, vol_value, vol_source)
+    risk = regime_risk.market_risk(adx_now, spy_vs_ma200_pct, vol_value, vol_source,
+                                    vix3m=vix3m_last)
     risk["memberships"] = regime_risk.quadrant_memberships(adx_now, spy_vs_ma200_pct,
                                                            vol_value, vol_source)
     quadrant = classify_quadrant(trend_strength, above_200, crisis_vol)
@@ -192,6 +211,11 @@ def classify_regime(
     ]
     if vix_last is not None:
         reasons.append(f"VIX {vix_last:.1f}" + (" — elevated" if crisis_vol else ""))
+        if vix3m_last:
+            ratio = vix_last / vix3m_last
+            reasons.append(f"VIX/VIX3M {ratio:.2f}" +
+                           (" — backwardation, acute stress" if ratio >= 1.0
+                            else " — contango" if ratio <= 0.9 else ""))
     if breadth_pct is not None:
         reasons.append(f"{breadth_pct:.0f}% of universe above its 200-day MA")
 
@@ -203,6 +227,7 @@ def classify_regime(
         "adx_trend": trend_strength,
         "above_200ma": above_200,
         "transition": transition,
+        "days_in_state": _days_in_state(adx_data["series"], trend_strength),
         "reasons": reasons,
         "risk": risk,
     }

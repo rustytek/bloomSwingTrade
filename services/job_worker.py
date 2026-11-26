@@ -81,6 +81,15 @@ def _run(job_id: int) -> int:
 
         result = handler(db, job.user_id, params, tick)
 
+        db.refresh(job)
+        if job.status != "running":
+            # Cancelled (or reaped) mid-run — discard the result so a stale
+            # build can't be served by latest_done() as if it completed.
+            db.rollback()
+            print(f"[job_worker] job {job_id} ({job.kind}) ended with status "
+                  f"{job.status} — result discarded")
+            return 0
+
         job.result_json = json.dumps(result, default=str)
         job.status = "done"
         job.progress = 1.0
@@ -192,7 +201,7 @@ def _daily_report(db, user_id: int, params: dict, tick) -> dict:
         raise ValueError(f"user {user_id} not found")
     # The key and prompt are read from the user row HERE rather than passed
     # in params, so a LiteLLM key is never copied into background_jobs.params_json.
-    api_key = user.litellm_api_key
+    api_key = user.get_litellm_key()
     system_prompt = user.report_system_prompt
 
     async def _go():
@@ -252,10 +261,47 @@ def _bar_storage_migration(db, user_id: int, params: dict, tick) -> dict:
     return bar_store.migrate(db, progress=tick, vacuum=bool(params.get("vacuum")))
 
 
+def _daily_guide(db, user_id: int, params: dict, tick) -> dict:
+    """Generate one user's Playbook AI guide out of the web process — same
+    reason as _daily_report (context build + LLM call must not run on the
+    event loop). The 180 s guide timeout plus a seconds-long context build is
+    well inside jobs.STALE_AFTER, so no heartbeat coroutine is needed.
+    A GuideCache row is written inside generate_guide; the latest one is what
+    the Playbook shows on load."""
+    import asyncio
+    import logging
+
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s: [guide worker] %(message)s")
+
+    from database.db import SessionLocal
+    from database.models import User
+    from services import guide_service
+
+    user = db.query(User).filter(User.id == user_id).first()
+    if user is None:
+        raise ValueError(f"user {user_id} not found")
+
+    async def _go():
+        guide_db = SessionLocal()
+        try:
+            tick(0.1, "Building today's playbook…")
+            wu = guide_db.query(User).filter(User.id == user_id).first()
+            tick(0.3, "Asking the AI model for the briefing…")
+            return await guide_service.generate_guide(
+                guide_db, wu, model=params.get("model") or None,
+                triggered_by=str(params.get("triggered_by") or "schedule"))
+        finally:
+            guide_db.close()
+
+    return asyncio.run(_go())
+
+
 HANDLERS = {
     "edge_matrix": _edge_matrix,
     "selftest": _selftest,
     "daily_report": _daily_report,
+    "daily_guide": _daily_guide,
     "history_backfill": _history_backfill,
     "bar_storage_migration": _bar_storage_migration,
 }

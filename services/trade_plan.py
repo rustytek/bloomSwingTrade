@@ -50,6 +50,20 @@ def clamp_regime_multiplier(regime_multiplier) -> float:
     return max(REGIME_MULTIPLIER_MIN, min(REGIME_MULTIPLIER_MAX, float(regime_multiplier)))
 
 
+EVIDENCE_MULTIPLIER_MIN = 0.0
+EVIDENCE_MULTIPLIER_MAX = 1.0
+
+
+def clamp_evidence_multiplier(evidence_multiplier) -> float:
+    """Clamp an evidence multiplier into [0, 1.0]; non-numeric falls back to
+    1.0 (no adjustment). Unlike the conviction knob (`edge_multiplier`,
+    floored at 0.5), evidence de-rating may take a plan to zero — measured
+    weak evidence means justified risk is small."""
+    if not _finite(evidence_multiplier):
+        return 1.0
+    return max(EVIDENCE_MULTIPLIER_MIN, min(EVIDENCE_MULTIPLIER_MAX, float(evidence_multiplier)))
+
+
 def build_trade_plan(
     bars: list[dict],
     account_size: float,
@@ -61,6 +75,7 @@ def build_trade_plan(
     atr_period: int = 14,
     edge_multiplier: float = 1.0,
     regime_multiplier: float | None = None,
+    evidence_multiplier: float | None = None,
 ) -> dict | None:
     """Build a complete trade plan from OHLCV bars and user risk settings.
 
@@ -74,6 +89,12 @@ def build_trade_plan(
     services/regime_risk.py::sizing_multiplier, clamped to [0.5, 1.0] and
     applied on top of the edge multiplier. When it is None the plan is
     byte-for-byte what it was before regime sizing existed (no extra keys).
+
+    `evidence_multiplier` (None = off) is the justified-Kelly de-rating from
+    services/edge_matrix.kelly_multiplier — t^2/(t^2+1) of the current
+    quadrant's evidence cell — clamped to [0, 1.0] and applied on top of the
+    other multipliers. It can take a plan to zero (weak measured evidence =
+    small justified risk); None reproduces the un-adjusted plan exactly.
 
     Returns None when there isn't enough data to compute an ATR or when the
     inputs can't produce a sane plan (zero/negative risk per share).
@@ -106,9 +127,12 @@ def build_trade_plan(
     target = entry + r_multiple * risk_per_share
     edge = clamp_edge_multiplier(edge_multiplier)
     regime = None if regime_multiplier is None else clamp_regime_multiplier(regime_multiplier)
+    evidence = None if evidence_multiplier is None else clamp_evidence_multiplier(evidence_multiplier)
     risk_dollars = account_size * risk_pct / 100.0 * edge
     if regime is not None:
         risk_dollars *= regime
+    if evidence is not None:
+        risk_dollars *= evidence
     shares = math.floor(risk_dollars / risk_per_share)
 
     capped = False
@@ -147,6 +171,10 @@ def build_trade_plan(
         # What the budget would have been without the regime cut, so the UI
         # can say "risking $70 instead of $100".
         plan["risk_dollars_before_regime"] = round(account_size * risk_pct / 100.0 * edge, 2)
+    if evidence is not None:
+        plan["evidence_multiplier"] = evidence
+        plan["risk_dollars_before_evidence"] = round(
+            account_size * risk_pct / 100.0 * edge * (regime or 1.0), 2)
     return plan
 
 

@@ -5,10 +5,10 @@ import logging
 import time
 from database.db import get_db
 from database.models import User, ReportCache
-from auth.deps import get_current_user
+from auth.deps import get_current_admin, get_current_user
 from services import market_data
 from services import ai_validation
-from services.ai_service import AIService, ai_service
+from services.ai_service import AIService, ai_service, call_chat_model, llm_base_url, llm_headers
 from services.tickers import normalize_ticker
 from config import get_settings
 
@@ -30,117 +30,6 @@ def current_settings():
     return get_settings()
 
 
-def llm_base_url() -> str:
-    s = current_settings()
-    provider = s.ai_provider.lower()
-    if provider == "litellm":
-        return s.litellm_url.rstrip("/")
-    return "https://api.openai.com"
-
-
-def llm_headers(api_key: str | None = None) -> dict:
-    s = current_settings()
-    provider = s.ai_provider.lower()
-    headers = {"Content-Type": "application/json"}
-    if provider == "litellm":
-        key = api_key or s.litellm_api_key
-        if not key:
-            raise RuntimeError("LITELLM_API_KEY is required when AI_PROVIDER=litellm")
-        headers["Authorization"] = f"Bearer {key}"
-    elif provider == "openai":
-        if not s.ai_api_key:
-            raise RuntimeError("AI_API_KEY is required when AI_PROVIDER=openai")
-        headers["Authorization"] = f"Bearer {s.ai_api_key}"
-    return headers
-
-
-async def call_chat_model(system: str, user_msg: str, model: str | None = None, timeout: float = 120.0,
-                          api_key: str | None = None) -> str:
-    import httpx
-
-    s = current_settings()
-    provider = s.ai_provider.lower()
-    if provider == "none":
-        raise RuntimeError("AI provider is disabled")
-
-    model_name = model or s.ai_model
-    if provider in ("litellm", "openai"):
-        url = f"{llm_base_url()}/v1/chat/completions"
-        payload = {
-            "model": model_name,
-            "stream": False,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_msg},
-            ],
-        }
-        logger.info(
-            "Market chat LLM request provider=%s base_url=%s model=%s user_chars=%s timeout=%s",
-            provider,
-            llm_base_url(),
-            model_name,
-            len(user_msg),
-            timeout,
-        )
-        client_timeout = httpx.Timeout(timeout, connect=15.0, read=timeout, write=60.0, pool=15.0)
-        try:
-            async with httpx.AsyncClient(timeout=client_timeout) as client:
-                resp = await client.post(url, json=payload, headers=llm_headers(api_key))
-        except httpx.TimeoutException as e:
-            logger.error(
-                "Market chat LLM timeout provider=%s url=%s model=%s timeout=%s error_type=%s error_repr=%r",
-                provider,
-                url,
-                model_name,
-                timeout,
-                type(e).__name__,
-                e,
-            )
-            raise RuntimeError(f"{provider} request timed out after {timeout:.0f}s ({type(e).__name__})") from e
-        except httpx.RequestError as e:
-            logger.error(
-                "Market chat LLM request error provider=%s url=%s model=%s error_type=%s error_repr=%r",
-                provider,
-                url,
-                model_name,
-                type(e).__name__,
-                e,
-            )
-            raise RuntimeError(f"{provider} request failed before a response: {type(e).__name__}: {e!r}") from e
-        else:
-            logger.info(
-                "Market chat LLM response provider=%s model=%s status=%s response_chars=%s",
-                provider,
-                model_name,
-                resp.status_code,
-                len(resp.text or ""),
-            )
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as e:
-                logger.error(
-                    "Market chat LLM HTTP error provider=%s url=%s model=%s status=%s body=%s",
-                    provider,
-                    url,
-                    model_name,
-                    resp.status_code,
-                    resp.text[:1000],
-                )
-                raise RuntimeError(f"{provider} returned HTTP {resp.status_code}: {resp.text[:500]}") from e
-            try:
-                return resp.json()["choices"][0]["message"]["content"]
-            except Exception as e:
-                logger.error(
-                    "Market chat LLM parse error provider=%s model=%s body=%s",
-                    provider,
-                    model_name,
-                    resp.text[:1000],
-                )
-                raise RuntimeError(f"{provider} returned an unexpected response shape: {e}") from e
-
-    raise RuntimeError(f"AI provider '{provider}' is not supported by this endpoint")
-
-
 class ChatRequest(BaseModel):
     question: str
 
@@ -153,6 +42,10 @@ class MarketChatRequest(BaseModel):
 
 class ReportRequest(BaseModel):
     model: str | None = None            # override report model
+
+
+class GuideRequest(BaseModel):
+    model: str | None = None            # override guide model
 
 
 class DebugLiteLLMRequest(BaseModel):
@@ -430,7 +323,7 @@ async def list_models(user: User = Depends(get_current_user)):
     url = f"{llm_base_url()}/v1/models"
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, headers=llm_headers(getattr(user, "litellm_api_key", None)))
+            resp = await client.get(url, headers=llm_headers(user.get_litellm_key()))
             resp.raise_for_status()
             data = resp.json()
     except Exception as e:
@@ -452,7 +345,7 @@ async def list_models(user: User = Depends(get_current_user)):
         "default": default,
         "aliases_only": aliases_only,
         "hidden_count": hidden if aliases_only else 0,
-        "key_source": "user" if getattr(user, "litellm_api_key", None) else "global",
+        "key_source": "user" if user.get_litellm_key() else "global",
         "provider": provider,
         "base_url": llm_base_url(),
     }
@@ -461,7 +354,7 @@ async def list_models(user: User = Depends(get_current_user)):
 @router.post("/debug/litellm")
 async def debug_litellm(
     req: DebugLiteLLMRequest,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_current_admin),
 ):
     """Run a direct OpenAI-compatible chat-completions smoke test from this app process."""
     s = current_settings()
@@ -476,7 +369,7 @@ async def debug_litellm(
     started = time.perf_counter()
     try:
         answer = await call_chat_model(system, user_msg, model=model_name, timeout=req.timeout,
-                                       api_key=getattr(user, "litellm_api_key", None))
+                                       api_key=user.get_litellm_key())
     except Exception as e:
         elapsed = time.perf_counter() - started
         logger.error(
@@ -674,7 +567,7 @@ async def market_chat(
 
     try:
         answer = await call_chat_model(system, user_msg, model=req.model, timeout=300.0,
-                                       api_key=user.litellm_api_key)
+                                       api_key=user.get_litellm_key())
     except Exception as e:
         logger.error(
             "Market chat failed user_id=%s model=%s error_type=%s error_repr=%r",
@@ -690,6 +583,43 @@ async def market_chat(
     validation = ai_validation.safe_validate_text(
         answer or "", facts, ai_validation.tickers_in_text(system + "\n" + user_msg) | set(facts))
     return {"answer": answer, "validation": validation}
+
+
+# ── Playbook guide (the "easy page" AI) ─────────────────────────────────────
+# A short morning briefing over TODAY'S OWN decision layer — regime, position
+# alerts, ranked setups with their trade plans, capacity, and the circuit
+# breaker — instead of a generic chat. The prompt, context builder, cache and
+# job entry point live in services/guide_service.py (shared with the 05:45
+# scheduled "daily_guide" job — see services/job_worker._daily_guide).
+
+@router.post("/guide")
+async def playbook_guide(
+    req: GuideRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A short AI briefing over the user's own Playbook payload — the easy-page
+    "glance and know what to trade and why" read. Cached in GuideCache; the
+    latest one also loads automatically on the Playbook."""
+    from services import guide_service
+    try:
+        return await guide_service.generate_guide(db, user, model=req.model,
+                                                  triggered_by="user")
+    except Exception as e:
+        logger.error("Playbook guide failed user_id=%s model=%s error_type=%s error_repr=%r",
+                     user.id, req.model or "(default)", type(e).__name__, e)
+        raise HTTPException(status_code=503, detail=f"Could not generate the guide: {e}")
+
+
+@router.get("/guide")
+def latest_playbook_guide(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The newest cached guide — the zero-cost glance. Nulls when none exists
+    (the 05:45 weekday job writes the morning one)."""
+    from services import guide_service
+    return guide_service.guide_payload(guide_service.latest_guide(db, user.id))
 
 
 @router.get("/report/{report_id}")

@@ -32,6 +32,7 @@ Starlette serializes with `allow_nan=False`, so a single NaN 500s the response.
 from __future__ import annotations
 
 import math
+from datetime import date
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -47,6 +48,8 @@ SECTOR_WARN_PCT = 30.0     # sector weight of portfolio market value
 SECTOR_BLOCK_PCT = 40.0
 
 HEAT_WARN_PCT = 80.0       # % of the open-R budget consumed
+
+EARNINGS_WARN_DAYS = 7     # calendar days (≈5 trading days) to next earnings → warn
 
 DEFAULT_MAX_OPEN_R_NOTE = (
     "max_open_r is derived as max_positions x risk_pct (every slot filled at full "
@@ -459,6 +462,8 @@ def assess_new_position(ticker: str, plan: dict, positions, quotes,
       sector wt    >= 40%  block, >= 30%  warn   (AFTER the add)
       open R       >  budget block, >= 80% of budget warn
       book already at max_positions -> block
+      earnings <= 7 calendar days out -> warn (never block; a missing or
+      unparseable next_earnings_date is unknown, not a risk)
     Nothing here refuses the trade on its own — it hands the UI a structured
     verdict to render before -> after.
     """
@@ -622,6 +627,22 @@ def assess_new_position(ticker: str, plan: dict, positions, quotes,
             f"numbers: {names}.",
             tickers=before_heat["positions_without_stop"],
         ))
+
+    # 7. earnings proximity — warn only, never block. Earnings are a judgement
+    #    call, and a missing/unparseable date is UNKNOWN, not a risk signal.
+    earnings_date = new_q.get("next_earnings_date")
+    if isinstance(earnings_date, str):
+        try:
+            days_until = (date.fromisoformat(earnings_date.strip()[:10]) - date.today()).days
+            if 0 <= days_until <= EARNINGS_WARN_DAYS:
+                warnings.append(_warn(
+                    "warn", "earnings_proximity",
+                    f"{ticker} reports earnings on {earnings_date.strip()[:10]} — "
+                    f"earnings gaps blow through stops; consider waiting or halving size.",
+                    earnings_date=earnings_date.strip()[:10], days_until=days_until,
+                ))
+        except (ValueError, TypeError):
+            pass
 
     blocks = [w for w in warnings if w["level"] == "block"]
     warns = [w for w in warnings if w["level"] == "warn"]

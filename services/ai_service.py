@@ -26,6 +26,118 @@ from database.models import User
 logger = logging.getLogger(__name__)
 
 
+def llm_base_url() -> str:
+    s = get_settings()
+    provider = s.ai_provider.lower()
+    if provider == "litellm":
+        return s.litellm_url.rstrip("/")
+    return "https://api.openai.com"
+
+
+def llm_headers(api_key: str | None = None) -> dict:
+    s = get_settings()
+    provider = s.ai_provider.lower()
+    headers = {"Content-Type": "application/json"}
+    if provider == "litellm":
+        key = api_key or s.litellm_api_key
+        if not key:
+            raise RuntimeError("LITELLM_API_KEY is required when AI_PROVIDER=litellm")
+        headers["Authorization"] = f"Bearer {key}"
+    elif provider == "openai":
+        if not s.ai_api_key:
+            raise RuntimeError("AI_API_KEY is required when AI_PROVIDER=openai")
+        headers["Authorization"] = f"Bearer {s.ai_api_key}"
+    return headers
+
+
+async def call_chat_model(system: str, user_msg: str, model: str | None = None, timeout: float = 120.0,
+                          api_key: str | None = None) -> str:
+    import httpx
+
+    s = get_settings()
+    provider = s.ai_provider.lower()
+    if provider == "none":
+        raise RuntimeError("AI provider is disabled")
+
+    model_name = model or s.ai_model
+    if provider in ("litellm", "openai"):
+        url = f"{llm_base_url()}/v1/chat/completions"
+        payload = {
+            "model": model_name,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        logger.info(
+            "Market chat LLM request provider=%s base_url=%s model=%s user_chars=%s timeout=%s",
+            provider,
+            llm_base_url(),
+            model_name,
+            len(user_msg),
+            timeout,
+        )
+        client_timeout = httpx.Timeout(timeout, connect=15.0, read=timeout, write=60.0, pool=15.0)
+        try:
+            async with httpx.AsyncClient(timeout=client_timeout) as client:
+                resp = await client.post(url, json=payload, headers=llm_headers(api_key))
+        except httpx.TimeoutException as e:
+            logger.error(
+                "Market chat LLM timeout provider=%s url=%s model=%s timeout=%s error_type=%s error_repr=%r",
+                provider,
+                url,
+                model_name,
+                timeout,
+                type(e).__name__,
+                e,
+            )
+            raise RuntimeError(f"{provider} request timed out after {timeout:.0f}s ({type(e).__name__})") from e
+        except httpx.RequestError as e:
+            logger.error(
+                "Market chat LLM request error provider=%s url=%s model=%s error_type=%s error_repr=%r",
+                provider,
+                url,
+                model_name,
+                type(e).__name__,
+                e,
+            )
+            raise RuntimeError(f"{provider} request failed before a response: {type(e).__name__}: {e!r}") from e
+        else:
+            logger.info(
+                "Market chat LLM response provider=%s model=%s status=%s response_chars=%s",
+                provider,
+                model_name,
+                resp.status_code,
+                len(resp.text or ""),
+            )
+            try:
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                logger.error(
+                    "Market chat LLM HTTP error provider=%s url=%s model=%s status=%s body=%s",
+                    provider,
+                    url,
+                    model_name,
+                    resp.status_code,
+                    resp.text[:1000],
+                )
+                raise RuntimeError(f"{provider} returned HTTP {resp.status_code}: {resp.text[:500]}") from e
+            try:
+                return resp.json()["choices"][0]["message"]["content"]
+            except Exception as e:
+                logger.error(
+                    "Market chat LLM parse error provider=%s model=%s body=%s",
+                    provider,
+                    model_name,
+                    resp.text[:1000],
+                )
+                raise RuntimeError(f"{provider} returned an unexpected response shape: {e}") from e
+
+    raise RuntimeError(f"AI provider '{provider}' is not supported by this endpoint")
+
+
+
 def _strip_json_fences(raw: str) -> str:
     return raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 
@@ -480,4 +592,4 @@ def get_ai_service(api_key: str | None = None) -> AIService:
 def ai_service(user: "User" = Depends(get_current_user)) -> AIService:
     """FastAPI dependency: build an AI service bound to the current user's
     LiteLLM key (falls back to the global key when the user has none)."""
-    return get_ai_service(api_key=getattr(user, "litellm_api_key", None))
+    return get_ai_service(api_key=user.get_litellm_key())

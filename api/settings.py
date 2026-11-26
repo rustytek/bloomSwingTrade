@@ -40,6 +40,9 @@ class SettingsResponse(BaseModel):
     # Scale position risk by the continuous regime multiplier (0.5-1.0).
     # Ships off: it changes real position sizes.
     regime_sizing: bool = False
+    # Scale per-setup risk by the justified-Kelly de-rating t^2/(t^2+1) from
+    # the edge matrix (services/edge_matrix.kelly_multiplier). Ships off.
+    kelly_sizing: bool = False
 
 
 _BREAKER_FIELDS = ("breaker_daily_loss_pct", "breaker_drawdown_reduce_pct",
@@ -62,6 +65,7 @@ class SettingsUpdate(BaseModel):
     breaker_drawdown_halt_pct: float | None = Field(default=None, ge=2, le=75)
     breaker_loss_streak: int | None = Field(default=None, ge=2, le=30)
     regime_sizing: bool | None = None
+    kelly_sizing: bool | None = None
 
 
 def _to_response(user: User) -> SettingsResponse:
@@ -82,6 +86,7 @@ def _to_response(user: User) -> SettingsResponse:
         breaker_loss_streak=getattr(user, "breaker_loss_streak", None),
         breaker_effective={k: v for k, v in circuit_breaker.thresholds_for(user).items() if k != "user_set"},
         regime_sizing=bool(getattr(user, "regime_sizing", False)),
+        kelly_sizing=bool(getattr(user, "kelly_sizing", False)),
     )
 
 

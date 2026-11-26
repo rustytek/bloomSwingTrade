@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import secrets
 import time
@@ -73,6 +74,8 @@ PLAN_KEYS = ("stop", "target", "strategy", "strategy_name", "planned_entry",
 _TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9.-]{0,14}$")
 
 # state -> {user_id, verifier, client_id, redirect_uri, meta, created}
+# In-memory state — assumes a single uvicorn worker. Running multiple workers
+# would split OAuth dedupe and the per-user order serialization across processes.
 _pending_oauth: dict[str, dict] = {}
 _locks: dict[int, asyncio.Lock] = {}
 
@@ -528,8 +531,8 @@ _SHARE_EPS = 1e-6
 
 
 def _key(ticker: str) -> str:
-    """Robinhood writes BRK.B; SwingTrader (yfinance) writes BRK-B."""
-    return str(ticker or "").upper().strip().replace(".", "-")
+    """Robinhood writes BRK.B and some feeds BRK/B; SwingTrader (yfinance) writes BRK-B."""
+    return str(ticker or "").upper().strip().replace(".", "-").replace("/", "-")
 
 
 def compare_holdings(rh_positions: list[dict], st_positions: list[PortfolioPosition]) -> list[dict]:
@@ -692,7 +695,7 @@ def validate_orders(orders: list[dict], quotes: dict[str, float], held: dict[str
         o = o if isinstance(o, dict) else {}
         errors: list[str] = []
         warnings: list[str] = []
-        ticker = str(o.get("ticker") or "").upper().strip().replace("/", "-")
+        ticker = _key(o.get("ticker"))
         if not _TICKER_RE.fullmatch(ticker):
             errors.append(f"Invalid ticker {o.get('ticker')!r}.")
         side = str(o.get("side") or "").lower()
@@ -702,17 +705,19 @@ def validate_orders(orders: list[dict], quotes: dict[str, float], held: dict[str
         shares = None
         try:
             f = float(raw_shares)
+            if not math.isfinite(f):
+                raise ValueError
             if f != int(f):
                 errors.append("Whole shares only.")
             shares = int(f)
             if not 1 <= shares <= MAX_SHARES:
                 errors.append(f"Shares must be between 1 and {MAX_SHARES:,}.")
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             errors.append("Shares must be a whole number.")
         limit = None
         try:
             limit = float(o.get("limit_price"))
-            if not limit > 0 or limit != limit:
+            if not math.isfinite(limit) or limit <= 0:
                 errors.append("Limit price must be above $0.")
                 limit = None
         except (TypeError, ValueError):
@@ -841,7 +846,7 @@ def duplicate_blocks(db: Session, user: User, rows: list[dict]) -> None:
              .filter(BrokerOrder.user_id == user.id, BrokerOrder.mode == "live",
                      BrokerOrder.ticker.in_(tickers))
              .order_by(BrokerOrder.id.desc()).all())
-    today = _now().date()
+    today = circuit_breaker.session_date(_now())
     for r in rows:
         if not r["ok"]:
             continue
@@ -858,7 +863,7 @@ def duplicate_blocks(db: Session, user: User, rows: list[dict]) -> None:
                 msg = (f"You already have an open {o.side} order for {o.ticker} (#{o.id}, {o.status}). "
                        "Cancel it before placing another.")
             elif (o.status == "filled" and o.dedupe_key == key and o.created_at is not None
-                  and o.created_at.date() == today):
+                  and circuit_breaker.session_date(o.created_at) == today):
                 msg = (f"An identical {o.side} order for {o.ticker} (#{o.id}) already filled today — "
                        "not placing it twice.")
             if msg:
@@ -990,6 +995,8 @@ async def place(db: Session, user: User, orders: list[dict], confirm: bool,
                 raise ValueError("Live mode, but Robinhood is not connected. Reconnect or switch to paper.")
             if not confirm:
                 raise ValueError("Live orders need confirm: true.")
+        if len(orders or []) > MAX_ORDERS:
+            raise ValueError(f"At most {MAX_ORDERS} orders per batch (got {len(orders)}).")
         rows, totals = _validate(orders, ctx, db, user)
         if mode == "live":
             duplicate_blocks(db, user, rows)

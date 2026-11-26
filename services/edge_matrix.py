@@ -178,6 +178,30 @@ def cell_confidence(n: int) -> str:
     return "high"
 
 
+def kelly_multiplier(cell: dict | None) -> float | None:
+    """Justified-Kelly de-rating for one evidence cell -> a multiplier in [0, 1].
+
+    The justified Kelly fraction for an edge measured with S = N_eff x edge^2
+    is S/(S+1). For a mean test S is exactly t^2, so the multiplier is
+    t^2/(t^2+1): ~0.5 at t=1, ~0.8 at t=2, -> 1 as evidence grows. Uses the
+    cell's AR(1)-effective t-stat, so dependent samples are already de-rated.
+
+    Returns None when the cell can't support a number (missing cell or
+    t-stat). A non-positive mean return -> 0.0: measured-negative evidence
+    means no justified risk at all. Can only ever shrink a position — the
+    result is never above 1."""
+    if not isinstance(cell, dict):
+        return None
+    t = _num(cell.get("t_stat"))
+    if t is None:
+        return None
+    mean = _num(cell.get("avg_period_return"))
+    if mean is not None and mean <= 0:
+        return 0.0
+    s = t * t
+    return min(1.0, s / (s + 1.0))
+
+
 # ── verdicts ────────────────────────────────────────────────────────────────
 def judge_cell(cell: dict, is_tagged: bool) -> tuple[str, str]:
     """(verdict, reason) for one (strategy, quadrant) cell.

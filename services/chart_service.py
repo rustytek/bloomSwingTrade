@@ -5,7 +5,7 @@ Provides chart-ready JSON for the dashboard and LLM report context.
 
 Data sources:
   - FRED API  : M2, Fed Funds Rate, 2yr/10yr yields
-  - yfinance  : VIX (^VIX), sector ETFs (XLK, XLE, …)
+  - yfinance  : VIX (^VIX, ^VIX3M), sector ETFs (XLK, XLE, …)
   - Screener  : Market breadth computed from the existing StockCache
                 (no external API — uses data we already have)
 
@@ -169,6 +169,30 @@ async def get_vix_data() -> list[dict]:
 
     data = await asyncio.to_thread(_fetch)
     _cache_set("vix", data)
+    return data
+
+
+async def get_vix3m_data() -> list[dict]:
+    """VIX3M (3-month VIX) 90-day daily history — [] on any failure."""
+    cached = _cache_get("vix3m")
+    if cached:  # truthy check — avoids serving a stale empty list
+        return cached
+
+    def _fetch():
+        try:
+            hist = yf.Ticker("^VIX3M").history(period="3mo", interval="1d", auto_adjust=True)
+            if hist.empty:
+                return []
+            return [
+                {"date": dt.strftime("%Y-%m-%d"), "value": round(float(row["Close"]), 2)}
+                for dt, row in hist.iterrows()
+            ]
+        except Exception as e:
+            logger.warning("VIX3M fetch failed: %s", e)
+            return []
+
+    data = await asyncio.to_thread(_fetch)
+    _cache_set("vix3m", data)
     return data
 
 

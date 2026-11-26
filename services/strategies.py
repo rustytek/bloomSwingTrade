@@ -781,12 +781,127 @@ class LowVolTrend(Strategy):
         }
 
 
+class MultiFactorRanker(Strategy):
+    id = "multi_factor_ranker"
+    name = "Multi-Factor Ranker"
+    description = (
+        "Ranks stocks by a fixed blend of the four best-documented "
+        "cross-sectional factors — skipped-month momentum, nearness to the "
+        "52-week high, low volatility, and overnight return bias — plus a "
+        "trend-quality term. The tested-edge panel shows whether the blend "
+        "actually pays in each regime."
+    )
+    details = {
+        "horizon": "Cross-sectional ranking; ~1-month hold, re-rank on each rebalance.",
+        "how": "Scores every candidate on a fixed-weight composite of the academically strongest per-stock factors, then holds the top-ranked names.",
+        "rules": [
+            "12-1 momentum (weight 0.35): total return from 252 to 21 bars ago — the most recent month is skipped because 1-month returns tend to reverse. Must be positive.",
+            "52-week-high nearness (weight 0.25): close / highest high of the last 252 bars; must be within 25% of the high. Names near their high keep outperforming (George & Hwang).",
+            "Inverse volatility (weight 0.15): annualized stdev of the last 60 daily returns, mapped exp(-3 × vol) so calmer names score higher.",
+            "Overnight bias (weight 0.15): mean overnight gap (open / prior close − 1) over the last 20 bars — momentum profits accrue overnight (Lou/Polk/Skouras), so a positive overnight drift is favored.",
+            "Trend quality (weight 0.10): R² of a log-linear fit on the last 60 closes, same fit as Momentum Rotation.",
+            "Rank all candidates by composite score; hold the top N.",
+        ],
+        "scoring": "score = 0.35 × min(1, mom_12-1 / 0.5) + 0.25 × close / 52wk_high + 0.15 × exp(−3 × ann_vol) + 0.15 × clamp(0.5 + overnight_bias × 100) + 0.10 × R²   — a fixed-weight 0..1 composite; each term is one normalized factor.",
+        "parameters": [
+            ["Momentum weight", "0.35 — 12-1 month return, must be > 0"],
+            ["52-week-high weight", "0.25 — close / 252-bar high, must be ≥ 0.75"],
+            ["Low-volatility weight", "0.15 — exp(−3 × annualized 60-bar vol)"],
+            ["Overnight-bias weight", "0.15 — mean overnight gap, last 20 bars"],
+            ["Trend-quality weight", "0.10 — R² of 60-bar log-linear fit"],
+            ["Min history", "260 bars"],
+        ],
+    }
+    min_bars = 260
+    regimes = ["trending_bull", "choppy_calm"]
+    horizon_days = 20   # ~1-month hold
+
+    def candidate(self, bars: list[dict], idx: int) -> dict | None:
+        lo = max(0, idx + 1 - 260)
+        window = bars[lo : idx + 1]
+        if len(window) < self.min_bars:
+            return None
+        closes = [b["close"] for b in window]
+        highs = [b["high"] for b in window]
+        opens = [b["open"] for b in window]
+        close = closes[-1]
+        if close <= 0:
+            return None
+
+        # 12-1 momentum: 252 -> 21 bars ago, skipping the last month
+        start_px = closes[-253]
+        end_px = closes[-22]
+        if start_px <= 0:
+            return None
+        mom_12_1 = end_px / start_px - 1
+        if mom_12_1 <= 0:
+            return None
+
+        # Nearness to the 52-week high
+        hi_52w = max(highs[-252:])
+        closeness = close / hi_52w if hi_52w > 0 else 0.0
+        if closeness < 0.75:
+            return None
+
+        # Inverse volatility: annualized stdev of the last 60 daily returns
+        px60 = np.array(closes[-61:], dtype=float)
+        rets = np.diff(px60) / px60[:-1]
+        if len(rets) < 2:
+            return None
+        vol = float(np.std(rets) * math.sqrt(252))
+        vol_score = math.exp(-3 * vol)
+
+        # Overnight bias: mean gap (open / prior close - 1), last 20 bars
+        gaps = [
+            opens[i] / closes[i - 1] - 1
+            for i in range(len(window) - 20, len(window))
+            if closes[i - 1] > 0
+        ]
+        overnight = float(np.mean(gaps)) if gaps else 0.0
+        overnight_score = min(1.0, max(0.0, 0.5 + overnight * 100))
+
+        # Trend quality: R² of a log-linear fit on the last 60 closes
+        win60 = closes[-60:]
+        if any(c <= 0 for c in win60):
+            return None
+        y = np.log(np.array(win60))
+        x = np.arange(len(win60), dtype=float)
+        slope, intercept = np.polyfit(x, y, 1)
+        y_fit = slope * x + intercept
+        ss_res = float(np.sum((y - y_fit) ** 2))
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        r2 = 1 - ss_res / ss_tot if ss_tot > 0 else 0.0
+
+        score = (
+            0.35 * min(1.0, mom_12_1 / 0.5)
+            + 0.25 * closeness
+            + 0.15 * vol_score
+            + 0.15 * overnight_score
+            + 0.10 * r2
+        )
+        return {
+            "score": score,
+            "state": "triggered",
+            "reasons": [
+                f"12-1 momentum {mom_12_1 * 100:+.0f}%",
+                f"{(1 - closeness) * 100:.0f}% below 52wk high",
+                f"{vol * 100:.0f}% annualized vol",
+                f"overnight bias {overnight * 100:+.2f}%/day",
+            ],
+            "mom_12_1": round(mom_12_1 * 100, 2),
+            "dist_52w_high": round((1 - closeness) * 100, 2),
+            "ann_vol": round(vol * 100, 1),
+            "overnight_bias": round(overnight * 100, 3),
+            "r2": round(r2, 3),
+        }
+
+
 STRATEGIES: dict[str, Strategy] = {
     s.id: s
     for s in (
         MomentumRotation(), Pullback50MA(), BreakoutVolume(), MeanReversionRSI2(),
         DualMomentum(), VolatilityBreakout(), SectorRotation(), BearReversalWatch(),
-        LowVolTrend(),
+        LowVolTrend(), MultiFactorRanker(),
     )
 }
 

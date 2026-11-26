@@ -443,7 +443,7 @@ def test_mean_reversion_triggers():
 EXPECTED_STRATEGY_IDS = {
     "momentum_rotation", "pullback_50ma", "breakout_volume", "mean_reversion",
     "dual_momentum", "volatility_breakout", "sector_rotation",
-    "bear_reversal_watch", "low_vol_trend",
+    "bear_reversal_watch", "low_vol_trend", "multi_factor_ranker",
 }
 
 

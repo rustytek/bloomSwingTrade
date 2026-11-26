@@ -71,7 +71,11 @@ def _finite(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-def _degrees(adx, spy_vs_ma200_pct, vol, vol_source: str) -> tuple[float, float, float]:
+_VIX3M_WIDTH = 0.06  # logistic width on the VIX/VIX3M ratio around 1.0
+
+
+def _degrees(adx, spy_vs_ma200_pct, vol, vol_source: str,
+             vix3m=None) -> tuple[float, float, float]:
     """(trending, above, stressed) degrees in [0, 1].
 
     - trending: ADX relative to ADX_CHOPPY (20) — the hard quadrant boundary
@@ -79,19 +83,25 @@ def _degrees(adx, spy_vs_ma200_pct, vol, vol_source: str) -> tuple[float, float,
       trending there). Unknown ADX -> 0.5.
     - above: SPY's % distance from its 200-day MA. Unknown -> 0.5.
     - stressed: VIX vs VIX_CRISIS (25), or the realized-vol proxy vs 22.
-      Unknown -> 0.5.
+      Unknown -> 0.5. When VIX3M is available the term-structure ratio
+      VIX/VIX3M blends in half the stress degree — backwardation (>1) is
+      acute stress, deep contango says the market expects vol to fall.
     """
     trending = _logistic((float(adx) - ADX_CHOPPY) / _ADX_WIDTH) if _finite(adx) else 0.5
     above = _logistic(float(spy_vs_ma200_pct) / _DIR_WIDTH_PCT) if _finite(spy_vs_ma200_pct) else 0.5
     if _finite(vol):
         thr = VIX_CRISIS if vol_source == "vix" else REALIZED_VOL_CRISIS
         stressed = _logistic((float(vol) - thr) / _VOL_WIDTH)
+        if vol_source == "vix" and _finite(vix3m) and float(vix3m) > 0:
+            term = _logistic((float(vol) / float(vix3m) - 1.0) / _VIX3M_WIDTH)
+            stressed = 0.5 * stressed + 0.5 * term
     else:
         stressed = 0.5
     return trending, above, stressed
 
 
-def market_risk(adx=None, spy_vs_ma200_pct=None, vol=None, vol_source: str = "vix") -> dict:
+def market_risk(adx=None, spy_vs_ma200_pct=None, vol=None, vol_source: str = "vix",
+                vix3m=None) -> dict:
     """Continuous hostility score and risk multiplier for the current tape.
 
     Returns {score, multiplier, components, explanation}; `score` is 0 (benign)
@@ -99,8 +109,10 @@ def market_risk(adx=None, spy_vs_ma200_pct=None, vol=None, vol_source: str = "vi
     [REGIME_MULTIPLIER_MIN, 1.0] and falls monotonically as the score rises.
     Choppiness is measured against ADX_TRENDING (25) — a market in the 20-25
     band is still somewhat directionless, so it takes a partial bite.
+    `vix3m` is optional: the VIX/VIX3M term-structure ratio then blends into
+    the volatility stress degree (backwardation adds, contango subtracts).
     """
-    trending, above, stressed = _degrees(adx, spy_vs_ma200_pct, vol, vol_source)
+    trending, above, stressed = _degrees(adx, spy_vs_ma200_pct, vol, vol_source, vix3m)
     bear = 1.0 - above
     strong = _logistic((float(adx) - ADX_TRENDING) / _ADX_WIDTH) if _finite(adx) else 0.5
     chop = 1.0 - strong
@@ -133,6 +145,10 @@ def market_risk(adx=None, spy_vs_ma200_pct=None, vol=None, vol_source: str = "vi
             "direction": {"spy_vs_ma200_pct": _round(spy_vs_ma200_pct), "bear": round(bear, 4),
                           "weight": _W_BEAR},
             "volatility": {"value": _round(vol), "source": vol_source if _finite(vol) else None,
+                           "vix3m": _round(vix3m),
+                           "vix_vix3m_ratio": (_round(float(vol) / float(vix3m), 3)
+                                               if _finite(vol) and _finite(vix3m) and float(vix3m) > 0
+                                               else None),
                            "stress": round(stressed, 4), "weight": _W_VOL},
             "trend": {"adx": _round(adx), "chop": round(chop, 4), "weight": _W_CHOP},
         },

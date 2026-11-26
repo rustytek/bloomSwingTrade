@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -105,6 +105,21 @@ def position_flags(pos: PortfolioPosition, quote: dict, bars: list[dict] | None 
                 "CONSIDER SELLING — it closed below its 200-day average, so the long-term uptrend "
                 "is broken. Re-check why you own it and tighten your stop."
             )
+    # Earnings proximity — a gap can jump the stop. A reason + a watch note;
+    # never a status (statuses stay price-driven), unknown dates stay silent.
+    earn = quote.get("next_earnings_date")
+    if isinstance(earn, str):
+        try:
+            days = (date.fromisoformat(earn[:10]) - date.today()).days
+            if 0 <= days <= 7:
+                reasons.append(f"earnings {earn[:10]}")
+                actions.append(
+                    f"EARNINGS ON {earn[:10]} — a gap can jump your stop. Decide now: hold "
+                    "through it, tighten the stop, or trim before the report."
+                )
+        except ValueError:
+            pass
+
     if not actions and reasons:
         actions.append(
             "HOLD, BUT WATCH — okay to keep for now, but it's weakening (" + ", ".join(reasons) + ")."
@@ -181,28 +196,45 @@ async def _build_regime(cache: dict[str, dict]) -> dict:
     vs_ma50 = ((spy_price - ma50) / ma50 * 100) if (spy_price and ma50) else None
     vs_ma200 = ((spy_price - ma200) / ma200 * 100) if (spy_price and ma200) else None
 
-    # VIX
-    vix_last = vix_chg5 = None
+    # VIX (+ VIX3M for the term-structure ratio — backwardation > 1 is acute
+    # stress and feeds the regime-risk multiplier via market_risk)
+    vix_last = vix_chg5 = vix3m_last = None
     try:
         vix = await chart_service.get_vix_data()
         if vix:
             vix_last = vix[-1]["value"]
             if len(vix) >= 6:
                 vix_chg5 = round(vix_last - vix[-6]["value"], 2)
+        vix3m = await chart_service.get_vix3m_data()
+        if vix3m:
+            vix3m_last = vix3m[-1]["value"]
     except Exception:
         pass
 
-    # Breadth — % of universe quotes above their 200-day MA
-    above = total = 0
+    # Breadth — % of universe quotes above the 200/50-day MAs, plus counts at
+    # the 52-week extremes (p52w >= 95 ~ new-high territory, <= 5 ~ new-low).
+    above = above50 = total = highs = lows = 0
     for ticker in UNIVERSE:
         q = cache.get(ticker, {}).get("quote")
-        if q and q.get("vs_ma200") is not None:
+        if not q:
+            continue
+        if q.get("vs_ma200") is not None:
             total += 1
             if q["vs_ma200"] > 0:
                 above += 1
+        if q.get("vs_ma50") is not None and q["vs_ma50"] > 0:
+            above50 += 1
+        p52w = q.get("p52w")
+        if p52w is not None:
+            if p52w >= 95:
+                highs += 1
+            elif p52w <= 5:
+                lows += 1
     breadth_pct = round(above / total * 100, 1) if total else None
+    breadth_above50 = round(above50 / total * 100, 1) if total else None
 
-    classified = classify_regime(spy, vix_last=vix_last, breadth_pct=breadth_pct)
+    classified = classify_regime(spy, vix_last=vix_last, breadth_pct=breadth_pct,
+                                 vix3m_last=vix3m_last)
     light = _QUADRANT_TO_LIGHT.get(classified["quadrant"], "yellow")
 
     reasons = list(classified["reasons"])
@@ -218,6 +250,7 @@ async def _build_regime(cache: dict[str, dict]) -> dict:
         "adx_trend": classified["adx_trend"],
         "above_200ma": classified.get("above_200ma"),
         "transition": classified["transition"],
+        "days_in_state": classified.get("days_in_state"),
         # Continuous regime risk (services/regime_risk.py, ML4T gap 4).
         "risk": classified.get("risk"),
         "spy": {
@@ -225,8 +258,11 @@ async def _build_regime(cache: dict[str, dict]) -> dict:
             "vs_ma50": round(vs_ma50, 2) if vs_ma50 is not None else None,
             "vs_ma200": round(vs_ma200, 2) if vs_ma200 is not None else None,
         },
-        "vix": {"last": vix_last, "chg_5d": vix_chg5},
-        "breadth": {"pct_above_ma200": breadth_pct, "sample": total},
+        "vix": {"last": vix_last, "chg_5d": vix_chg5, "vix3m": vix3m_last,
+                "vix_vix3m_ratio": (round(vix_last / vix3m_last, 3)
+                                    if vix_last and vix3m_last else None)},
+        "breadth": {"pct_above_ma200": breadth_pct, "pct_above_ma50": breadth_above50,
+                    "at_52w_high": highs, "at_52w_low": lows, "sample": total},
         "reasons": reasons,
     }
 
@@ -273,7 +309,8 @@ def _build_setups(cache: dict[str, dict], held: set[str], account_size: float,
                   active_ids: set[str] | None = None,
                   per_strategy: int = 3, overall: int = 8,
                   selection: dict | None = None,
-                  regime_multipliers: dict[str, float] | None = None) -> list[dict]:
+                  regime_multipliers: dict[str, float] | None = None,
+                  evidence_multipliers: dict[str, float] | None = None) -> list[dict]:
     """Top setups across the active strategies.
 
     `selection`, when passed, is filled in with HOW the list was chosen — how
@@ -336,6 +373,12 @@ def _build_setups(cache: dict[str, dict], held: set[str], account_size: float,
             # Only when the user turned regime sizing ON — otherwise the call
             # (and the plan) is exactly what it always was.
             plan_kwargs["regime_multiplier"] = regime_multipliers.get(setup.strategy, 1.0)
+        if evidence_multipliers is not None:
+            # Only when kelly_sizing is ON and the strategy has a usable cell —
+            # otherwise the plan is exactly what it always was.
+            ev = evidence_multipliers.get(setup.strategy)
+            if ev is not None:
+                plan_kwargs["evidence_multiplier"] = ev
         plan = build_trade_plan(
             bars,
             account_size=account_size,
@@ -423,7 +466,22 @@ def _resolve_active_strategies(db: Session, user, quadrant: str | None) -> tuple
                    "Strategy.regimes tags."),
     }
     if not opted_in:
-        return base, summary, None
+        # Kelly sizing still needs the cached matrix even when the
+        # tag-override is off — load it for sizing without changing which
+        # strategies run.
+        if not getattr(user, "kelly_sizing", False):
+            return base, summary, None
+        matrix = None
+        try:
+            from services.edge_matrix import get_cached_matrix
+            matrix = get_cached_matrix(user.id)   # cache read only — never builds
+        except Exception:  # noqa: BLE001
+            matrix = None
+        if not isinstance(matrix, dict):
+            matrix = None
+        summary["matrix_available"] = matrix is not None
+        summary["matrix_generated_at"] = (matrix or {}).get("generated_at")
+        return base, summary, matrix
 
     matrix = None
     try:
@@ -509,6 +567,41 @@ def _regime_sizing(user, regime: dict) -> tuple[dict, dict, dict | None]:
     return fits, summary, multipliers
 
 
+def _kelly_sizing(user, matrix, quadrant: str | None) -> tuple[dict | None, dict]:
+    """(per-strategy evidence multipliers, summary) for the Playbook.
+
+    Opt-in via User.kelly_sizing (ships OFF — it changes real position
+    sizes). Each active strategy's multiplier is the justified-Kelly de-rating
+    t^2/(t^2+1) of its edge-matrix cell for the CURRENT quadrant
+    (services/edge_matrix.kelly_multiplier) — it can only ever shrink a plan.
+    A strategy with no usable cell keeps full size (absent from the map).
+    Returns (None, summary) whenever sizing can't or shouldn't apply."""
+    enabled = bool(getattr(user, "kelly_sizing", False))
+    summary = {
+        "enabled": enabled,
+        "matrix_available": isinstance(matrix, dict),
+        "note": ("Each setup's risk is scaled by t²/(t²+1) of its strategy's measured "
+                 "edge in this regime — weak evidence, small size."
+                 if enabled else
+                 "Kelly de-rating is off — every setup is sized at full risk % "
+                 "(turn it on in Settings to let measured edge set the size)."),
+    }
+    if not enabled or not isinstance(matrix, dict) or not quadrant:
+        return None, summary
+    try:
+        from services.edge_matrix import kelly_multiplier
+        cells = matrix.get("strategies") or {}
+        out = {}
+        for sid in STRATEGIES:
+            cell = ((cells.get(sid) or {}).get("cells") or {}).get(quadrant)
+            m = kelly_multiplier(cell)
+            if m is not None:
+                out[sid] = m
+        return (out or None), summary
+    except Exception:  # noqa: BLE001 — informational; never break the Playbook
+        return None, summary
+
+
 async def build_today(db: Session, user_id: int, force: bool = False) -> dict:
     if not force:
         hit = _cache.get(user_id)
@@ -539,9 +632,11 @@ async def build_today(db: Session, user_id: int, force: bool = False) -> dict:
     held = {p.ticker for p in positions}
     selection: dict = {}
     regime_fit, regime_sizing, regime_multipliers = _regime_sizing(user, regime)
+    kelly_multipliers, kelly_sizing = _kelly_sizing(user, matrix, regime["quadrant"])
     setups = _build_setups(cache, held, account_size, plan_risk_pct, atr_stop_mult, r_multiple,
                            active_ids=active_ids, selection=selection,
-                           regime_multipliers=regime_multipliers)
+                           regime_multipliers=regime_multipliers,
+                           evidence_multipliers=kelly_multipliers)
 
     strategy_regime_status = []
     for s in STRATEGIES.values():
@@ -641,6 +736,7 @@ async def build_today(db: Session, user_id: int, force: bool = False) -> dict:
         "strategy_regime_status": strategy_regime_status,
         "evidence_regimes": evidence,
         "regime_sizing": regime_sizing,
+        "kelly_sizing": kelly_sizing,
         "suppressed_by_regime": suppressed,
         "circuit_breaker": breaker,
         "checklist": checklist,
@@ -659,6 +755,7 @@ async def build_today(db: Session, user_id: int, force: bool = False) -> dict:
             "atr_stop_mult": atr_stop_mult,
             "r_multiple": r_multiple,
             "regime_sizing": regime_sizing["enabled"],
+            "kelly_sizing": kelly_sizing["enabled"],
         },
         "disclaimer": "Decision-support only. Verify position sizing, taxes, liquidity, and "
                       "your own risk tolerance before placing any order.",

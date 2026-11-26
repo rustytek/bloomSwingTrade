@@ -24,6 +24,9 @@ class User(Base):
 
     # Per-user LiteLLM virtual key — keeps each user's AI token usage separate.
     # When null, the AI path falls back to the global key from config.
+    # Stored Fernet-encrypted via services/secrets_box (same protection as
+    # broker tokens); rows written before encryption existed are legacy
+    # plaintext and still work via get_litellm_key().
     litellm_api_key = Column(String(256), nullable=True)
 
     # Per-user AI system-prompt overrides. When null, the built-in default
@@ -61,12 +64,36 @@ class User(Base):
     # position sizes; with it off sizing is exactly what it always was.
     regime_sizing = Column(Boolean, default=False, nullable=True)
 
+    # Opt-in: scale per-setup risk by the justified-Kelly de-rating
+    # t²/(t²+1) read off the edge-matrix cell for the current quadrant
+    # (services/edge_matrix.kelly_multiplier). Ships OFF — it changes real
+    # position sizes; can only shrink a plan, never grow one.
+    kelly_sizing = Column(Boolean, default=False, nullable=True)
+
     watchlist = relationship("WatchlistItem", back_populates="user", cascade="all, delete-orphan")
     portfolio = relationship("PortfolioPosition", back_populates="user", cascade="all, delete-orphan")
 
     @property
     def has_litellm_key(self) -> bool:
         return bool(self.litellm_api_key)
+
+    def set_litellm_key(self, key: str | None) -> None:
+        """Store the per-user LiteLLM key encrypted (services/secrets_box)."""
+        if key:
+            from services import secrets_box
+            self.litellm_api_key = secrets_box.encrypt(key)
+        else:
+            self.litellm_api_key = None
+
+    def get_litellm_key(self) -> str | None:
+        """Decrypt the stored key; pre-encryption plaintext rows still work."""
+        if not self.litellm_api_key:
+            return None
+        from services import secrets_box
+        try:
+            return secrets_box.decrypt(self.litellm_api_key)
+        except secrets_box.SecretsUnavailable:
+            return self.litellm_api_key   # legacy plaintext row
 
 
 class WatchlistItem(Base):
@@ -322,6 +349,19 @@ class ReportCache(Base):
     model = Column(String(128), nullable=True)          # resolved model that generated it
     # services/ai_validation.py block: the report checked against the numbers
     # that were in its prompt. NULL = generated before validation existed.
+    validation_json = Column(Text, nullable=True)
+
+
+class GuideCache(Base):
+    __tablename__ = "guide_cache"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    answer_markdown = Column(Text, nullable=False)
+    generated_at = Column(DateTime, default=utcnow)
+    triggered_by = Column(String(16), default="user")   # "user" | "schedule"
+    model = Column(String(128), nullable=True)          # resolved model that generated it
+    # services/ai_validation.py block, same convention as ReportCache.
     validation_json = Column(Text, nullable=True)
 
 
